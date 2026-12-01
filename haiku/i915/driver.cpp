@@ -1299,6 +1299,15 @@ apply_settings()
 	// FBC on. Off by default; the settings may turn them on again.
 	lx_glue_set_param("enable_fbc", "0");
 	lx_glue_set_param("enable_psr", "0");
+	// Display version 12 and later update the planes through the display
+	// state buffer (DSB), a list of register writes the display engine
+	// carries out at the blank and that ends with an interrupt. On the
+	// Tiger Lake of the X12 Detachable none of those commits finished: every
+	// one waited the 10 s of "flip_done timed out" (the pipe ran, vertical
+	// blank interrupts came, the DSB went idle without its own). Commits by
+	// the processor (Linux's way without a DSB, and the only one before
+	// Tiger Lake) work; the settings may turn the DSB on again.
+	lx_glue_set_param("enable_dsb", "0");
 
 	void* handle = load_driver_settings(DRIVER_NAME);
 	if (handle == NULL)
@@ -1326,11 +1335,12 @@ apply_settings()
 
 /*	The Intel GPUs this driver takes: by default Gen 9's big cores
 	(Skylake, Kaby Lake, Amber Lake, Coffee Lake, Whiskey Lake, Comet Lake),
-	whose code paths the 2017 iMac's Kaby Lake GT3e proved, and Gemini Lake
-	(the Yoga 11e's UHD 605); with "haiku_probe all" in the settings every
-	Gen 9 and later GPU i915 knows (Broxton/Apollo Lake, Ice Lake, Jasper/Elkhart Lake, Tiger Lake, Rocket
-	Lake, Alder/Raptor Lake, Meteor Lake, DG1, DG2), not tried on hardware
-	yet. Older ones stay with Haiku's intel_extreme: Valleyview and
+	whose code paths the 2017 iMac's Kaby Lake GT3e proved, Gemini Lake
+	(the Yoga 11e's UHD 605) and Tiger Lake (the ThinkPad X12 Detachable's
+	Iris Xe); with "haiku_probe all" in the settings every Gen 9 and later
+	GPU i915 knows (Broxton/Apollo Lake, Ice Lake, Jasper/Elkhart Lake,
+	Rocket Lake, Alder/Raptor Lake, Meteor Lake, DG1, DG2), not tried on
+	hardware yet. Older ones stay with Haiku's intel_extreme: Valleyview and
 	Cherryview need the IOSF sideband and GPUs before Sandy Bridge AGP's
 	intel-gtt, neither of which this add-on has. intel_extreme leaves the
 	GPUs this driver takes alone while it is installed and has not given up
@@ -1338,14 +1348,15 @@ apply_settings()
 	"haiku_gpus 00:02.0,..." limits the driver to some GPUs. */
 
 #define LX_ID(id, ...)	id
-static const uint16 kGen9CoreIds[] = {
+static const uint16 kDefaultIds[] = {
 	INTEL_SKL_IDS(LX_ID), INTEL_KBL_IDS(LX_ID), INTEL_CFL_IDS(LX_ID),
 	INTEL_WHL_IDS(LX_ID), INTEL_CML_IDS(LX_ID), INTEL_GLK_IDS(LX_ID),
+	INTEL_TGL_IDS(LX_ID),
 };
 static const uint16 kGen9AndLaterIds[] = {
 	INTEL_BXT_IDS(LX_ID),
 	INTEL_ICL_IDS(LX_ID), INTEL_EHL_IDS(LX_ID),
-	INTEL_JSL_IDS(LX_ID), INTEL_TGL_IDS(LX_ID), INTEL_RKL_IDS(LX_ID),
+	INTEL_JSL_IDS(LX_ID), INTEL_RKL_IDS(LX_ID),
 	INTEL_ADLS_IDS(LX_ID), INTEL_ADLP_IDS(LX_ID), INTEL_ADLN_IDS(LX_ID),
 	INTEL_RPLS_IDS(LX_ID), INTEL_RPLU_IDS(LX_ID), INTEL_RPLP_IDS(LX_ID),
 	INTEL_MTL_IDS(LX_ID), INTEL_DG1_IDS(LX_ID), INTEL_DG2_IDS(LX_ID),
@@ -1370,7 +1381,7 @@ is_i915_gpu(const pci_info& info)
 {
 	if (info.vendor_id != 0x8086 || info.class_base != PCI_display)
 		return false;
-	if (!listed(kGen9CoreIds, B_COUNT_OF(kGen9CoreIds), info.device_id)
+	if (!listed(kDefaultIds, B_COUNT_OF(kDefaultIds), info.device_id)
 		&& (!sProbeAll || !listed(kGen9AndLaterIds,
 			B_COUNT_OF(kGen9AndLaterIds), info.device_id)))
 		return false;
