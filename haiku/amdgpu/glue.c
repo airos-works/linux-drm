@@ -1188,6 +1188,9 @@ lx_glue_console_test(void)
 }
 
 
+static int lx_import_shared_buffer(struct drm_file *file, void __user *arg);
+
+
 long
 lx_glue_ioctl(void *_file, unsigned int cmd, void *arg)
 {
@@ -1195,6 +1198,11 @@ lx_glue_ioctl(void *_file, unsigned int cmd, void *arg)
 	long result;
 	if (filp->f_op->unlocked_ioctl == NULL)
 		return -ENOTTY;
+	if (cmd == DRM_IOCTL_AMDGPU_GEM_USERPTR) {
+		result = lx_import_shared_buffer(filp->private_data, arg);
+		if (result != -ENOENT)
+			return result;
+	}
 	result = filp->f_op->unlocked_ioctl(filp, cmd, (unsigned long)arg);
 	if (result == 0 && (cmd == DRM_IOCTL_MODE_ATOMIC
 			|| cmd == DRM_IOCTL_MODE_SETCRTC)) {
@@ -1421,6 +1429,7 @@ struct lx_mapping {
 	unsigned long first, last;	/* the fake offsets' pages it maps */
 	unsigned long subtree_last;
 	bool attached;
+	bool share_bo;
 	struct mutex fault_lock;	/* faults share pages->pfns */
 	void (*invalidate)(void *owner, unsigned long first, unsigned long count);
 	void *owner;
@@ -1434,6 +1443,61 @@ INTERVAL_TREE_DEFINE(struct lx_mapping, node, unsigned long, subtree_last,
 
 static struct rb_root_cached lx_mappings = RB_ROOT_CACHED;
 static DEFINE_MUTEX(lx_mappings_lock);
+
+
+/* Summit imports a clone of app_server's back buffer as host memory.
+ * A device mapping cannot be wired as user pages. If the primary explicitly
+ * shared this mapping, give the caller a handle to the very same GEM object.
+ * Ordinary host allocations still go through amdgpu's userptr path. */
+static int
+lx_import_shared_buffer(struct drm_file *file, void __user *arg)
+{
+	struct drm_amdgpu_gem_userptr request;
+	struct drm_gem_object *object = NULL;
+	struct lx_mapping *mapping;
+	void *cache;
+	int error;
+
+	if (copy_from_user(&request, arg, sizeof(request)))
+		return -EFAULT;
+	if (request.flags != (AMDGPU_GEM_USERPTR_VALIDATE | AMDGPU_GEM_USERPTR_REGISTER))
+		return -ENOENT;
+	cache = lx_haiku_shared_buffer_cache(request.addr, request.size);
+	if (cache == NULL)
+		return -ENOENT;
+
+	/* A clone has the same cache even in a different team. A matching
+	 * address, area name or size alone would not identify the object.
+	 * Hold a GEM reference before dropping the lock that excludes unmap. */
+	mutex_lock(&lx_mappings_lock);
+	for (mapping = lx_mapping_tree_iter_first(&lx_mappings, 0, ~0UL);
+			mapping != NULL;
+			mapping = lx_mapping_tree_iter_next(mapping, 0, ~0UL)) {
+		if (mapping->owner != cache || !mapping->share_bo)
+			continue;
+		struct drm_gem_object *bo = mapping->vma.vm_private_data;
+		if (bo != NULL && bo->dev == file->minor->dev && bo->size == request.size
+				&& (mapping->vma.vm_flags & VM_WRITE)) {
+			drm_gem_object_get(bo);
+			object = bo;
+		}
+		break;
+	}
+	mutex_unlock(&lx_mappings_lock);
+	lx_haiku_put_buffer_cache(cache);
+	if (object == NULL)
+		return -EINVAL;
+
+	error = drm_gem_handle_create(file, object, &request.handle);
+	drm_gem_object_put(object);
+	if (error)
+		return error;
+	if (copy_to_user(arg, &request, sizeof(request))) {
+		drm_gem_handle_delete(file, request.handle);
+		return -EFAULT;
+	}
+	return 0;
+}
 
 
 /*	unmap_mapping_range(): \a start and \a length are bytes of the fake
@@ -1471,10 +1535,12 @@ lx_glue_unmap_mapping_range(struct address_space *as, loff_t start,
 	held) for the pages that move: their indices within the mapping. */
 void *
 lx_glue_map(void *_file, unsigned long long offset, unsigned long size,
-	int writable, void (*invalidate)(void *owner, unsigned long first,
+	unsigned int flags, void (*invalidate)(void *owner, unsigned long first,
 		unsigned long count), void *owner)
 {
 	struct file *filp = _file;
+	struct drm_file *file = filp->private_data;
+	bool writable = flags & DRM_HAIKU_MAP_WRITE;
 	struct lx_mapping *mapping;
 	unsigned long count = size >> PAGE_SHIFT;
 	int error;
@@ -1497,6 +1563,8 @@ lx_glue_map(void *_file, unsigned long long offset, unsigned long size,
 	mutex_init(&mapping->fault_lock);
 	mapping->invalidate = invalidate;
 	mapping->owner = owner;
+	mapping->share_bo = writable && (flags & DRM_HAIKU_MAP_SHARE_BO)
+		&& file->minor->type == DRM_MINOR_PRIMARY;
 
 	/* any page aligned address: only offsets within the area count */
 	mapping->vma.vm_start = 0x100000000UL;

@@ -50,8 +50,10 @@ void *lx_glue_select(void *file, void (*notify)(void *cookie, unsigned int event
 	void *cookie, unsigned int *ready);
 void lx_glue_deselect(void *select);
 
+void *lx_haiku_shared_buffer_cache(unsigned long address, unsigned long size);
+void lx_haiku_put_buffer_cache(void *cache);
 void *lx_glue_map(void *file, unsigned long long offset, unsigned long size,
-	int writable, void (*invalidate)(void *owner, unsigned long first,
+	unsigned int flags, void (*invalidate)(void *owner, unsigned long first,
 		unsigned long count), void *owner);
 long lx_glue_map_fault(void *mapping, unsigned long first, unsigned long *pfns,
 	unsigned long max, int *caching);

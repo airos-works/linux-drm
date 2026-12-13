@@ -603,6 +603,48 @@ release_cache(BufferCache* cache)
 }
 
 
+/*!	Look up the caller's complete writable view of a device mapping. The
+	cache is shared by clone_area() and held by reference until the glue has
+	matched it against the live mappings. Never take the Linux mapping lock
+	with a VM lock held: invalidation takes the locks in the opposite order.
+*/
+extern "C" void*
+lx_haiku_shared_buffer_cache(unsigned long address, unsigned long size)
+{
+	if (size == 0 || !IS_USER_ADDRESS(address))
+		return NULL;
+
+	VMAddressSpace* space = VMAddressSpace::GetCurrent();
+	if (space == NULL)
+		return NULL;
+	VMCache* cache = NULL;
+	if (space->ReadLock() == B_OK) {
+		VMArea* area = space->LookupArea(address);
+		const uint32 required = B_SHARED_AREA | B_READ_AREA | B_WRITE_AREA;
+		if (area != NULL && area->Base() == address && area->Size() == size
+			&& area->cache_type == CACHE_TYPE_DEVICE && area->cache_offset == 0
+			&& (area->protection & required) == required) {
+			cache = vm_area_get_locked_cache(area);
+			if (area->page_protections != NULL) {
+				cache->ReleaseRefAndUnlock();
+				cache = NULL;
+			} else
+				cache->Unlock();
+		}
+		space->ReadUnlock();
+	}
+	space->Put();
+	return cache;
+}
+
+
+extern "C" void
+lx_haiku_put_buffer_cache(void* cache)
+{
+	((VMCache*)cache)->ReleaseRef();
+}
+
+
 static status_t
 map_buffer(DeviceCookie* cookie, drm_haiku_map* request)
 {
@@ -619,7 +661,7 @@ map_buffer(DeviceCookie* cookie, drm_haiku_map* request)
 		return status;
 	}
 	void* mapping = lx_glue_map(cookie->file, request->offset, request->size,
-		(request->flags & 1) != 0, invalidate_buffer, cache);
+		request->flags, invalidate_buffer, cache);
 	if (int error = lx_glue_is_error(mapping)) {
 		cache->ReleaseRef();
 		return haiku_status(error);

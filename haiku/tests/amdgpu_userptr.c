@@ -17,6 +17,10 @@
 	  pages must be let go once the GPU is done, before its address space
 	  goes, or the kernel panics on the wired area.
 
+	amdgpu_userptr --shared [render [primary]]
+	  Only test GPU writes to a clone of a shared GTT buffer (card0 by
+	  default). Use the matching render and primary nodes on the same GPU.
+
 	amdgpu_userptr [rounds [device]]	default 50, /dev/dri/renderD128
 
 	cc -I<linux-drm>/linux/include/uapi -I<linux-drm>/haiku/compat/include \
@@ -251,21 +255,57 @@ create_buffer(const char* name, void** address, size_t size)
 }
 
 
-static const uint32_t kLibdrmFlags = AMDGPU_GEM_USERPTR_ANONONLY
-	| AMDGPU_GEM_USERPTR_REGISTER | AMDGPU_GEM_USERPTR_VALIDATE;
+/* libdrm on Haiku also imports file-backed buffers. */
+static const uint32_t kLibdrmFlags = AMDGPU_GEM_USERPTR_REGISTER
+	| AMDGPU_GEM_USERPTR_VALIDATE;
+
+
+static area_id
+create_shared_buffer(int fd, void** address)
+{
+	union drm_amdgpu_gem_create create = {};
+	create.in.bo_size = SIZE;
+	create.in.alignment = B_PAGE_SIZE;
+	create.in.domains = AMDGPU_GEM_DOMAIN_GTT;
+	create.in.domain_flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
+	if (drm_ioctl(fd, DRM_IOCTL_AMDGPU_GEM_CREATE, &create) != 0)
+		return -1;
+
+	union drm_amdgpu_gem_mmap mmapArgs = {};
+	mmapArgs.in.handle = create.out.handle;
+	if (drm_ioctl(fd, DRM_IOCTL_AMDGPU_GEM_MMAP, &mmapArgs) != 0)
+		return -1;
+	struct drm_haiku_map map = {};
+	map.offset = mmapArgs.out.addr_ptr;
+	map.size = SIZE;
+	map.flags = DRM_HAIKU_MAP_WRITE | DRM_HAIKU_MAP_SHARE_BO;
+	if (drm_ioctl(fd, DRM_HAIKU_IOCTL_MAP, &map) != 0)
+		return -1;
+	*address = (void*)(uintptr_t)map.address;
+	if (set_area_protection(map.area, B_READ_AREA | B_WRITE_AREA
+			| B_CLONEABLE_AREA) != B_OK)
+		return -1;
+	return map.area;
+}
 
 
 static void
-test_clone(struct gpu* gpu)
+test_clone(struct gpu* gpu, int primary)
 {
 	void* original;
-	area_id area = create_buffer("back buffer", &original, SIZE);
+	area_id area = primary >= 0 ? create_shared_buffer(primary, &original)
+		: create_buffer("back buffer", &original, SIZE);
+	CHECK(area >= 0, "%s back buffer", primary >= 0 ? "shared GTT" : "B_NO_LOCK");
+	if (area < 0)
+		return;
 	void* address;
 	area_id clone = clone_area("back buffer clone", &address, B_ANY_ADDRESS,
 		B_READ_AREA | B_WRITE_AREA, area);
-	CHECK(area >= 0 && clone >= 0, "B_NO_LOCK area and its clone");
-	if (area < 0 || clone < 0)
+	CHECK(clone >= 0, "back buffer clone");
+	if (clone < 0) {
+		delete_area(area);
 		return;
+	}
 	memset(original, 0, SIZE);
 
 	uint32_t handle = import(gpu->fd, address, SIZE, kLibdrmFlags);
@@ -273,7 +313,12 @@ test_clone(struct gpu* gpu)
 		handle ? "" : strerror(errno));
 	if (handle == 0)
 		goto out;
-	CHECK(map_gpu_va(gpu->fd, handle, USER_VA, SIZE) == 0, "GEM_VA");
+	int mapped = map_gpu_va(gpu->fd, handle, USER_VA, SIZE);
+	CHECK(mapped == 0, "GEM_VA");
+	if (mapped != 0) {
+		close_handle(gpu->fd, handle);
+		goto out;
+	}
 
 	gpu_build_writes(gpu, 0xabc00000, 1);
 	uint64_t seq = gpu_submit(gpu, handle);
@@ -428,7 +473,19 @@ main(int argc, char** argv)
 		printf("FAIL  cannot set up %s: %s\n", sDevice, strerror(errno));
 		return 2;
 	}
-	test_clone(&gpu);
+	if (argc > 1 && strcmp(argv[1], "--shared") == 0) {
+		const char* path = argc > 3 ? argv[3] : "/dev/dri/card0";
+		int primary = open(path, O_RDWR | O_CLOEXEC);
+		if (primary < 0) {
+			perror(path);
+			return 2;
+		}
+		test_clone(&gpu, primary);
+		close(primary);
+		close(gpu.fd);
+		return sFailures != 0;
+	}
+	test_clone(&gpu, -1);
 	test_refusals(&gpu);
 	test_big(&gpu);
 
@@ -439,7 +496,7 @@ main(int argc, char** argv)
 		"(%lld ms)", rounds, (long long)(system_time() - start) / 1000);
 
 	// the GPU still works for this team's own import afterwards
-	test_clone(&gpu);
+	test_clone(&gpu, -1);
 	printf("%d failure(s)\n", sFailures);
 	return sFailures != 0;
 }
