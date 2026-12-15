@@ -866,7 +866,7 @@ leave_call()
 }
 
 
-static void
+static bool
 close_door()
 {
 	MutexLocker locker(sSleepLock);
@@ -881,7 +881,8 @@ close_door()
 		locker.Lock();
 	}
 	if (sCallsUnderway > 0)
-		TRACE("sleeping with %" B_PRId32 " calls under way\n", sCallsUnderway);
+		TRACE("still %" B_PRId32 " calls under way\n", sCallsUnderway);
+	return sCallsUnderway == 0;
 }
 
 
@@ -922,7 +923,12 @@ power_hook(void* cookie, bool resume, int32 state)
 			return B_OK;
 		}
 
-		close_door();
+		// S0 can leave the GPU running. Do not tear down its display
+		// power domains while a timed-out operation still holds them.
+		if (!close_door()) {
+			open_door();
+			return B_BUSY;
+		}
 		int result = lx_glue_suspend();
 		if (result <= 0) {
 			open_door();
@@ -997,8 +1003,11 @@ device_control(void* _cookie, uint32 op, void* buffer, size_t length)
 		if (!IS_USER_ADDRESS(buffer)
 			|| user_memcpy(&request, buffer, sizeof(request)) != B_OK)
 			return B_BAD_ADDRESS;
-		return haiku_status(lx_glue_force_connector(cookie->file,
-			request.connector_id, request.force));
+		enter_call();
+		int error = lx_glue_force_connector(cookie->file,
+			request.connector_id, request.force);
+		leave_call();
+		return haiku_status(error);
 	}
 
 	if (op == kDrmHaikuSetParam) {
@@ -1024,8 +1033,10 @@ device_control(void* _cookie, uint32 op, void* buffer, size_t length)
 			|| user_memcpy(&request, buffer, sizeof(request)) != B_OK)
 			return B_BAD_ADDRESS;
 		int current, maximum;
+		enter_call();
 		int error = lx_glue_backlight(cookie->file, request.brightness,
 			&current, &maximum);
+		leave_call();
 		if (error != 0)
 			return haiku_status(error);
 		request.brightness = current;
@@ -1043,8 +1054,10 @@ device_control(void* _cookie, uint32 op, void* buffer, size_t length)
 		if (!IS_USER_ADDRESS(buffer)
 			|| user_memcpy(&request, buffer, sizeof(request)) != B_OK)
 			return B_BAD_ADDRESS;
+		enter_call();
 		int error = lx_glue_crc(cookie->file, request.crtc_index,
 			request.op, request.crc, &request.frame, request.window);
+		leave_call();
 		if (error != 0)
 			return haiku_status(error);
 		if (user_memcpy(buffer, &request, sizeof(request)) != B_OK)
