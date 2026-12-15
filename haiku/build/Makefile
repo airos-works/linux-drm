@@ -224,6 +224,10 @@ $(AMD_OBJS) $(AMD_FP_OBJS): GROUP_FLAGS := $(AMD_INCLUDES) -DBUILD_FEATURE_TIMIN
 $(AMD_FP_OBJS): GROUP_FLAGS += -msse -msse2 -mhard-float -D_LINUX_FPU_COMPILATION_UNIT
 endif
 $(CORE_OBJS): GROUP_FLAGS :=
+ifeq ($(KIND),i915)
+# Let i915 distinguish suspend-to-idle from S3 in its system sleep path.
+$(OUT)/obj/linux/drivers/gpu/drm/i915/i915_driver.o: GROUP_FLAGS += -DCONFIG_ACPI_SLEEP=1
+endif
 TRACE_OBJS := $(call obj,$(filter-out compat/% glue/%,$(TRACE_CALLS))) \
 	$(patsubst compat/%.c,$(OUT)/obj/compat/%.o,$(filter compat/%,$(TRACE_CALLS))) \
 	$(patsubst glue/%.c,$(OUT)/obj/glue/%.o,$(filter glue/%,$(TRACE_CALLS)))

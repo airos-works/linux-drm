@@ -655,7 +655,12 @@ acpi_get_table(const char *signature, u32 instance,
 		? AE_OK : 1;
 }
 #define acpi_put_table(table)	do { } while (0)
+#if defined(LX_ADDON_I915) && defined(CONFIG_ACPI_SLEEP)
+int lx_i915_target_state(void);
+#define acpi_target_system_state()	lx_i915_target_state()
+#else
 #define acpi_target_system_state()	0
+#endif
 #define ACPI_STATE_S0	0
 #define ACPI_STATE_S3	3
 

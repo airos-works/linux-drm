@@ -304,42 +304,38 @@ lx_glue_shutdown(void)
 
 
 
-/* Sleeping: the GPUs stay as they are (discrete GPUs keep their power). */
-int
-lx_glue_suspend(void)
-{
-	return 0;
-}
-
-
-void
-lx_glue_resume(void)
-{
-}
-
-
-/* Suspend to RAM (S3) powers the GPU off: it comes back without its display
- * clocks, power wells, PLLs and link, which only i915 can bring up again.
- * Linux' system sleep path: prepare, suspend and suspend_late before, and
- * resume_early, resume and complete after (i915_pm_ops). The compat
- * acpi_target_system_state() is 0, but CONFIG_ACPI_SLEEP is off, so i915
- * takes every system sleep for S3 (suspend_to_idle() false). */
+/* i915's system sleep path uses the ACPI target to choose the OpRegion
+ * notification and whether the DMC can keep managing display power. The
+ * device manager serializes system sleep transitions. */
 static bool deep_suspended[MAX_GPUS];
+static int sleep_target = ACPI_STATE_S0;
 
 int
-lx_glue_suspend_deep(void)
+lx_i915_target_state(void)
+{
+	return sleep_target;
+}
+
+
+static int
+suspend_gpus(int target)
 {
 	int i, count = 0;
 
+	sleep_target = target;
 	for (i = 0; i < probed_count; i++) {
 		struct pci_dev *pdev = probed[i];
 		struct device *kdev = &pdev->dev;
+		struct drm_device *drm = drm_device_of(pdev);
 		int r;
 
-		if (drm_device_of(pdev) == NULL)
+		if (drm == NULL)
+			continue;
+		if (target == ACPI_STATE_S0 && !IS_TIGERLAKE_UY(to_i915(drm)))
 			continue;
 
-		pr_info("i915: suspending %s to RAM\n", pci_name(pdev));
+		pr_info("i915: suspending %s to %s\n", pci_name(pdev),
+			target == ACPI_STATE_S0 ? "idle" : "RAM");
 		r = i915_pm_ops.prepare(kdev);
 		if (r == 0) {
 			r = i915_pm_ops.suspend(kdev);
@@ -363,6 +359,27 @@ lx_glue_suspend_deep(void)
 }
 
 
+int
+lx_glue_suspend(void)
+{
+	return suspend_gpus(ACPI_STATE_S0);
+}
+
+
+void
+lx_glue_resume(void)
+{
+	lx_glue_resume_deep();
+}
+
+
+int
+lx_glue_suspend_deep(void)
+{
+	return suspend_gpus(ACPI_STATE_S3);
+}
+
+
 void
 lx_glue_resume_deep(void)
 {
@@ -377,7 +394,8 @@ lx_glue_resume_deep(void)
 			continue;
 		deep_suspended[i] = false;
 
-		pr_info("i915: resuming %s from RAM\n", pci_name(pdev));
+		pr_info("i915: resuming %s from %s\n", pci_name(pdev),
+			sleep_target == ACPI_STATE_S0 ? "idle" : "RAM");
 		r = i915_pm_ops.resume_early(kdev);
 		if (r != 0)
 			pr_err("i915: early resume of %s: %d\n", pci_name(pdev), r);
@@ -387,6 +405,7 @@ lx_glue_resume_deep(void)
 		i915_pm_ops.complete(kdev);
 		pr_info("i915: %s resumed\n", pci_name(pdev));
 	}
+	sleep_target = ACPI_STATE_S0;
 }
 
 
